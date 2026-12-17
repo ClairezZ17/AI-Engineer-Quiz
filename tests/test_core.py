@@ -369,3 +369,148 @@ def test_version_endpoint_reports_name_and_version():
     payload = version()
     assert payload["name"] == "keepstack"
     assert payload["version"]
+
+
+def _tag_asset(asset_id, name):
+    conn = get_conn()
+    conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name.lower(),))
+    tid = conn.execute("SELECT id FROM tags WHERE name = ?", (name.lower(),)).fetchone()["id"]
+    conn.execute(
+        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, source) VALUES (?, ?, 'manual')",
+        (asset_id, tid),
+    )
+    conn.commit()
+    ingest.reindex_fts(asset_id)
+
+
+def test_combined_filters_paging_and_csv_export():
+    import csv
+    import uuid as uuidlib
+
+    from fastapi.testclient import TestClient
+
+    from keepstack.app import app
+    from keepstack.audit import now_iso
+
+    marker = "zzfilterharbor"
+    harbor = ingest.ingest_stream(
+        io.BytesIO(_img_bytes((10, 20, 30))), "zz_harbor_a.jpg", title=f"{marker} quay")
+    blocked = ingest.ingest_stream(
+        io.BytesIO(_img_bytes((11, 21, 31))), "zz_harbor_b.jpg", title=f"{marker} internal dock")
+    partial = ingest.ingest_stream(
+        io.BytesIO(_img_bytes((12, 22, 32))), "zz_harbor_c.jpg", title=f"{marker} other")
+    for asset, names in (
+        (harbor, ["approved", "campaign"]),
+        (blocked, ["approved", "campaign", "internal"]),
+        (partial, ["approved"]),
+    ):
+        for name in names:
+            _tag_asset(asset["id"], name)
+
+    conn = get_conn()
+    conn.execute(
+        "UPDATE assets SET description = ? WHERE id = ?",
+        ('Say "hello",\nthen more', harbor["id"]),
+    )
+    conn.commit()
+    ingest.reindex_fts(harbor["id"])
+    cur = conn.execute(
+        "INSERT INTO collections (uuid, name, kind, created_at) VALUES (?, ?, 'folder', ?)",
+        (str(uuidlib.uuid4()), "ZZ Harbor Set", now_iso()),
+    )
+    collection_id = cur.lastrowid
+    conn.execute(
+        "INSERT INTO collection_assets (collection_id, asset_id, added_at) VALUES (?, ?, ?)",
+        (collection_id, harbor["id"], now_iso()),
+    )
+    conn.commit()
+
+    assert search.search(include_tag=["approved"], exclude_tag=["Approved"])["total"] == 0
+    matched = search.search(
+        q=marker,
+        include_tag=["approved", "campaign", "approved"],
+        exclude_tag=["internal"],
+        collection_id=collection_id,
+        media_type="image",
+        sort="oldest",
+    )
+    assert [item["uuid"] for item in matched["items"]] == [harbor["uuid"]]
+    assert search.search(q=marker, media_type="video", collection_id=collection_id)["total"] == 0
+    assert search.search(q="@@@")["total"] >= 0
+
+    ties = [
+        ingest.ingest_stream(io.BytesIO(_img_bytes((1, 2, 3))), "zz_tie_1.jpg", title="zztie one"),
+        ingest.ingest_stream(io.BytesIO(_img_bytes((4, 5, 6))), "zz_tie_2.jpg", title="zztie two"),
+        ingest.ingest_stream(io.BytesIO(_img_bytes((7, 8, 9))), "zz_tie_3.jpg", title="zztie three"),
+    ]
+    for asset in ties:
+        _tag_asset(asset["id"], "zztie")
+    conn.execute(
+        "UPDATE assets SET created_at = ? WHERE id IN (?, ?, ?)",
+        ("2020-01-01T00:00:00+00:00", *[asset["id"] for asset in ties]),
+    )
+    conn.commit()
+    first = search.search(include_tag=["zztie"], sort="newest", limit=2, offset=0)
+    second = search.search(include_tag=["zztie"], sort="newest", limit=2, offset=2)
+    seen = [item["id"] for item in first["items"]] + [item["id"] for item in second["items"]]
+    assert first["total"] == 3
+    assert seen == sorted(seen, reverse=True)
+    assert len(set(seen)) == 3
+    keyword_order = [item["id"] for item in search.search(q="zztie", sort="oldest")["items"]]
+    assert keyword_order == sorted(keyword_order)
+
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": "Bearer " + login.json()["token"]}
+        exported = client.get(
+            "/api/assets/export",
+            params={
+                "q": marker,
+                "include_tag": ["approved", "campaign"],
+                "exclude_tag": ["internal"],
+                "collection_id": collection_id,
+                "media_type": "image",
+                "sort": "oldest",
+            },
+            headers=headers,
+        )
+        assert exported.status_code == 200
+        parsed = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
+        assert [row["uuid"] for row in parsed] == [harbor["uuid"]]
+        assert parsed[0]["description"] == 'Say "hello",\nthen more'
+        tag_names = parsed[0]["tags"].split("; ")
+        assert tag_names == sorted(tag_names)
+        assert "approved" in tag_names and "campaign" in tag_names
+        empty = client.get("/api/assets/export", params={"q": "zz-no-such-needle"}, headers=headers)
+        assert list(csv.DictReader(io.StringIO(empty.content.decode("utf-8-sig")))) == []
+        assert empty.content.decode("utf-8-sig").splitlines()[0].startswith("uuid,title,description")
+        assert client.get("/api/assets/export").status_code == 401
+
+        renamed = client.patch(
+            f"/api/assets/{harbor['uuid']}",
+            json={"title": "zzrenamed harbor quay"},
+            headers=headers,
+        )
+        assert renamed.status_code == 200
+        found = client.get("/api/assets", params={"q": "zzrenamed"}, headers=headers)
+        assert any(item["uuid"] == harbor["uuid"] for item in found.json()["items"])
+        added = client.post(
+            f"/api/assets/{harbor['uuid']}/tags",
+            json={"name": "freshlabel"},
+            headers=headers,
+        )
+        assert added.status_code == 200
+        tagged = client.get(
+            "/api/assets",
+            params=[("include_tag", "freshlabel"), ("include_tag", "approved")],
+            headers=headers,
+        )
+        assert any(item["uuid"] == harbor["uuid"] for item in tagged.json()["items"])
+        negative = client.get(
+            "/api/assets",
+            params={"include_tag": "zztie", "offset": -3, "limit": 1, "sort": "oldest"},
+            headers=headers,
+        )
+        assert negative.status_code == 200
+        assert negative.json()["items"][0]["id"] == keyword_order[0]

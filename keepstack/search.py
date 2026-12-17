@@ -17,11 +17,13 @@ from . import ai
 from .db import get_conn
 
 SORTS = {
-    "newest": "a.created_at DESC",
-    "oldest": "a.created_at ASC",
-    "name": "a.title ASC",
-    "largest": "a.size DESC",
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "name": "a.title ASC, a.id ASC",
+    "largest": "a.size DESC, a.id DESC",
 }
+
+EXPORT_COLUMNS = ("uuid", "title", "description", "filename", "media_type", "tags", "created_at")
 
 
 def _fts_query(q: str) -> str:
@@ -30,11 +32,77 @@ def _fts_query(q: str) -> str:
     return " ".join(f'"{t}"*' for t in terms)
 
 
+def _clean_tags(names: Optional[list[str]]) -> list[str]:
+    seen: list[str] = []
+    for name in names or []:
+        cleaned = (name or "").strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return seen
+
+
+def _order(sort: str) -> str:
+    return SORTS.get(sort, SORTS["newest"])
+
+
+def _filter(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tag: Optional[list[str]] = None,
+    exclude_tag: Optional[list[str]] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+) -> tuple[str, str, list, bool]:
+    """Return join SQL, where SQL, bound params, and whether the filter is empty by contradiction."""
+    include = _clean_tags([*(include_tag or []), *([tag] if tag else [])])
+    exclude = _clean_tags(exclude_tag)
+    if set(include) & set(exclude):
+        return "", "", [], True
+
+    where = ["a.status = ?"]
+    params: list = [status]
+    join = ""
+    fts = _fts_query(q) if q and q.strip() else ""
+    if fts:
+        where.append("a.id IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
+        params.append(fts)
+    if media_type:
+        where.append("a.media_type = ?")
+        params.append(media_type)
+    if collection_id:
+        where.append(
+            "EXISTS (SELECT 1 FROM collection_assets ca "
+            "WHERE ca.asset_id = a.id AND ca.collection_id = ?)"
+        )
+        params.append(collection_id)
+    for name in include:
+        where.append(
+            "EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+            "WHERE at.asset_id = a.id AND t.name = ?)"
+        )
+        params.append(name)
+    for name in exclude:
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+            "WHERE at.asset_id = a.id AND t.name = ?)"
+        )
+        params.append(name)
+    return join, " AND ".join(where), params, False
+
+
+def _empty_result(status: str, mode: str) -> dict:
+    return {"total": 0, "items": [], "facets": _facets(status), "mode": mode}
+
+
 def search(
     *,
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    include_tag: Optional[list[str]] = None,
+    exclude_tag: Optional[list[str]] = None,
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -48,35 +116,22 @@ def search(
     if mode == "semantic" and q.strip():
         return _semantic_search(q, media_type, status, limit, offset)
 
-    where = ["a.status = ?"]
-    params: list = [status]
-    join = ""
+    join, where_sql, params, empty = _filter(
+        q=q, media_type=media_type, tag=tag, include_tag=include_tag,
+        exclude_tag=exclude_tag, collection_id=collection_id, status=status,
+    )
+    if empty:
+        return _empty_result(status, mode)
 
-    if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
-        where.append("asset_fts MATCH ?")
-        params.append(_fts_query(q))
-    if media_type:
-        where.append("a.media_type = ?")
-        params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
-    if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
-        params.append(collection_id)
-
-    where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
-
+    offset = max(0, offset)
+    limit = max(0, limit)
     total = conn.execute(
         f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
     ).fetchone()["c"]
 
     rows = conn.execute(
         f"""SELECT a.* FROM assets a{join} WHERE {where_sql}
-            ORDER BY {order} LIMIT ? OFFSET ?""",
+            ORDER BY {_order(sort)} LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     ).fetchall()
 
@@ -86,6 +141,52 @@ def search(
         "facets": _facets(status),
         "mode": mode,
     }
+
+
+def export_rows(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tag: Optional[list[str]] = None,
+    exclude_tag: Optional[list[str]] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+) -> list[dict]:
+    """Every matching asset, in the same order as ``search``, with export columns."""
+    join, where_sql, params, empty = _filter(
+        q=q, media_type=media_type, tag=tag, include_tag=include_tag,
+        exclude_tag=exclude_tag, collection_id=collection_id, status=status,
+    )
+    if empty:
+        return []
+    rows = get_conn().execute(
+        f"""SELECT a.uuid, a.title, a.description, a.filename, a.media_type, a.created_at,
+                   (
+                     SELECT group_concat(name, '; ')
+                     FROM (
+                       SELECT t.name AS name
+                       FROM tags t
+                       JOIN asset_tags at ON at.tag_id = t.id
+                       WHERE at.asset_id = a.id
+                       ORDER BY t.name
+                     )
+                   ) AS tags
+            FROM assets a{join}
+            WHERE {where_sql}
+            ORDER BY {_order(sort)}""",
+        params,
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = {col: row[col] for col in EXPORT_COLUMNS}
+        item["title"] = item["title"] or ""
+        item["description"] = item["description"] or ""
+        item["filename"] = item["filename"] or ""
+        item["tags"] = item["tags"] or ""
+        out.append(item)
+    return out
 
 
 def _semantic_search(q, media_type, status, limit, offset) -> dict:

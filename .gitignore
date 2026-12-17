@@ -20,3 +20,9 @@ Thumbs.db
 .idea/
 .vscode/
 .claude/
+
+# Local notes. Not part of the assignment submission.
+task.md
+项目进展报告.md
+项目维护与升级手册.md
+docs/archive/

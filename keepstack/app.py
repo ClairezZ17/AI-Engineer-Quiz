@@ -6,6 +6,7 @@ single-page web client is served from the ``web/`` directory at the root.
 """
 from __future__ import annotations
 
+import csv
 import io
 import ipaddress
 import json
@@ -173,11 +174,35 @@ async def upload_assets(
     return {"created": results}
 
 
+def _asset_query(
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tag: Optional[list[str]] = None,
+    exclude_tag: Optional[list[str]] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+) -> dict:
+    return {
+        "q": q,
+        "media_type": media_type,
+        "tag": tag,
+        "include_tag": include_tag or [],
+        "exclude_tag": exclude_tag or [],
+        "collection_id": collection_id,
+        "status": status,
+        "sort": sort,
+    }
+
+
 @app.get("/api/assets")
 def list_assets(
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    include_tag: list[str] = Query(default=[]),
+    exclude_tag: list[str] = Query(default=[]),
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -186,8 +211,36 @@ def list_assets(
     offset: int = 0,
     user: dict = Depends(require_user),
 ):
-    return search.search(q=q, media_type=media_type, tag=tag, collection_id=collection_id,
-                         status=status, sort=sort, mode=mode, limit=limit, offset=offset)
+    return search.search(
+        **_asset_query(q, media_type, tag, include_tag, exclude_tag, collection_id, status, sort),
+        mode=mode, limit=limit, offset=offset,
+    )
+
+
+@app.get("/api/assets/export")
+def export_assets(
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tag: list[str] = Query(default=[]),
+    exclude_tag: list[str] = Query(default=[]),
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+    user: dict = Depends(require_user),
+):
+    rows = search.export_rows(
+        **_asset_query(q, media_type, tag, include_tag, exclude_tag, collection_id, status, sort)
+    )
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(search.EXPORT_COLUMNS), lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="assets.csv"'},
+    )
 
 
 def _get_asset_or_404(uuid: str) -> dict:

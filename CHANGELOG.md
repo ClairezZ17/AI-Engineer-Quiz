@@ -8,6 +8,12 @@ semantic versioning.
 
 ### Added
 
+- Combined library filters: keyword, one collection, multiple required tags,
+  multiple excluded tags, and media type apply together. Active assets only.
+- CSV export of every match, using the same filters and sort as the list and
+  ignoring the current page. Tags are sorted and joined with a semicolon and
+  space. An empty result still includes the header.
+- Library paging, 12 items per page, with previous, next, and the match total.
 - Parse common XMP RDF fields into structured metadata, catalog fields, and
   full-text search.
 - OCR images at ingest through the Tesseract binary when it is installed, so
@@ -21,7 +27,6 @@ semantic versioning.
   regions, best-fit sizing, and rotation for IIIF image requests.
 - Added `python -m keepstack gc` to remove blob files no longer referenced by
   active assets or their version history.
-
 - IIIF Presentation API 3.0 manifest at `GET /iiif/3/{uuid}/manifest.json`, so
   viewers like Mirador and Universal Viewer open assets directly with their
   label and metadata.
@@ -31,6 +36,11 @@ semantic versioning.
 
 ### Changed
 
+- Keyword search follows the selected sort instead of relevance rank. Equal
+  creation times break ties on asset id, so pages neither repeat nor skip rows.
+- The sign-in request is now POST. The page used to send a GET with a body,
+  which the browser rejected while the form still said the password was wrong.
+- The semantic search control is hidden. The semantic API remains available.
 - Switched the web interface to a light theme: white and soft-gray surfaces
   with an indigo accent, applied across the app, placeholders, and share pages.
 - Centered the captions in generated seed images so square thumbnails no
